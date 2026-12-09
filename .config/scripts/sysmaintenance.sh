@@ -40,6 +40,7 @@ CURRENT_TS=$(date +"%Y-%m-%d_%H-%M-%S")
 
 # Defaults / options
 AUTO_YES=0
+INTERACTIVE_PKGS=0
 NO_REBOOT=0
 UPDATE_MIRRORS_FLAG=0
 KEEP_PACCACHE=2
@@ -54,7 +55,8 @@ show_help() {
 Usage: $0 [options]
 Options:
   -f, --full            Full run: enable --yes and --update-mirrors
-  -y, --yes             Non-interactive mode (assume yes / pass --noconfirm)
+  -y, --yes             Fully unattended mode (also skip end prompts)
+  -i, --interactive     Ask before pacman/yay/orphan actions (default: non-interactive)
   -m, --update-mirrors  Update mirrorlists (cachyos-rate-mirrors or reflector)
   --no-reboot           Don't reboot or prompt to reboot at the end
   --no-aur              Skip AUR updates and AUR cache cleanup
@@ -70,6 +72,7 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         -f|--full) AUTO_YES=1; UPDATE_MIRRORS_FLAG=1; shift ;;
         -y|--yes) AUTO_YES=1; shift ;;
+        -i|--interactive) INTERACTIVE_PKGS=1; shift ;;
         -m|--update-mirrors) UPDATE_MIRRORS_FLAG=1; shift ;;
         --no-reboot) NO_REBOOT=1; shift ;;
         --no-aur) SKIP_AUR=1; shift ;;
@@ -120,6 +123,14 @@ for bat in /sys/class/power_supply/BAT*; do
     fi
 done
 
+# Quick network check before asking for sudo
+if command -v nm-online &> /dev/null && systemctl is-active --quiet NetworkManager; then
+    if ! nm-online -q -t 2; then
+        echo -e "${C_RED}No active network connection detected. Aborting.${C_RESET}"
+        exit 1
+    fi
+fi
+
 # Refresh sudo credentials and keep them alive until script exits
 echo -e "${C_BLUE}Refreshing sudo credentials...${C_RESET}"
 sudo -v || {
@@ -159,10 +170,12 @@ dir_size_bytes() {
     echo "${out:-0}"
 }
 
-# Common confirmation flag for pacman / AUR helpers
-noconfirm_args=()
-if (( AUTO_YES == 1 )); then
-    noconfirm_args=(--noconfirm)
+# Package commands are non-interactive by default (unless -i/--interactive is set)
+noconfirm_args=(--noconfirm)
+yay_noninteractive_args=(--noconfirm --answerdiff None --answerclean None --answeredit None --answerupgrade None)
+if (( INTERACTIVE_PKGS == 1 && AUTO_YES == 0 )); then
+    noconfirm_args=()
+    yay_noninteractive_args=()
 fi
 
 # ---------------------------------------------------------------------------
@@ -236,7 +249,7 @@ else
     case "$aur_helper" in
         yay)
             # -Sua updates AUR only (no redundant repo sync); --cleanafter & --removemake prevent build bloat & orphan makedepends
-            if yay -Sua --cleanafter --removemake --sudoloop "${noconfirm_args[@]}"; then
+            if yay -Sua --cleanafter --removemake --sudoloop "${yay_noninteractive_args[@]}"; then
                 aur_status="Updated (yay)"
             else
                 aur_status="Failed (yay)"
@@ -252,8 +265,8 @@ else
             fi
             ;;
         pamac)
-            pamac_args=()
-            (( AUTO_YES == 1 )) && pamac_args=(--no-confirm)
+            pamac_args=(--no-confirm)
+            (( INTERACTIVE_PKGS == 1 && AUTO_YES == 0 )) && pamac_args=()
             if pamac upgrade --aur "${pamac_args[@]}"; then
                 aur_status="Updated (pamac)"
             else
@@ -281,10 +294,9 @@ if (( pacman_ok == 1 )); then
         echo -e "${C_BLUE}Found ${#orphans[@]} orphan package(s):${C_RESET}"
         printf '  - %s\n' "${orphans[@]}"
 
-        remove_orphans=0
-        if (( AUTO_YES == 1 )); then
-            remove_orphans=1
-        elif [[ -t 0 ]]; then
+        remove_orphans=1
+        if (( INTERACTIVE_PKGS == 1 && AUTO_YES == 0 )) && [[ -t 0 ]]; then
+            remove_orphans=0
             read -r -p $'\033[1;34mRemove these orphan packages? (Tip: mark wanted tools with "sudo pacman -D --asexplicit <pkg>") [y/N] \033[0m' orphan_resp
             [[ "$orphan_resp" =~ ^[Yy]$ ]] && remove_orphans=1
         fi
@@ -320,11 +332,6 @@ fi
 echo -e "${C_BLUE}Cleaning pacman cache (keep last ${KEEP_PACCACHE} installed versions + purge uninstalled)...${C_RESET}"
 pac_cache_before=$(dir_size_hr /var/cache/pacman/pkg/)
 pac_cache_after="$pac_cache_before"
-
-if ! command -v paccache &> /dev/null; then
-    echo -e "${C_YELLOW}paccache not available; installing pacman-contrib...${C_RESET}"
-    sudo pacman -S --needed --noconfirm pacman-contrib || echo -e "${C_YELLOW}Could not install pacman-contrib; skipping pacman cache cleanup.${C_RESET}"
-fi
 
 if command -v paccache &> /dev/null; then
     # Keep last KEEP_PACCACHE versions of installed packages
@@ -526,7 +533,9 @@ else
         echo -e "${C_GREEN}Maintenance finished — no reboot required.${C_RESET}"
     fi
     if command -v notify-send &> /dev/null; then
-        if (( kernel_updated == 1 )); then
+        if (( pacman_ok == 0 )) || [[ "$aur_status" == Failed* ]]; then
+            notify-send -u critical "System maintenance finished with errors" "Check log: $log_file"
+        elif (( kernel_updated == 1 )); then
             notify-send "System maintenance completed" "Kernel updated — reboot recommended."
         else
             notify-send "System maintenance completed" "All tasks finished."
